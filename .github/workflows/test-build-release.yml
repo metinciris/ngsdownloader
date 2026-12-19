@@ -1,0 +1,65 @@
+name: Test and build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go test -race ./...
+      - run: go vet ./...
+      - name: Build standalone executables
+        shell: bash
+        run: |
+          mkdir -p dist
+          export CGO_ENABLED=0
+          VERSION=${GITHUB_REF_NAME#v}
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VERSION=0.1.0; fi
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o dist/ngsdownloader-windows-amd64.exe .
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o dist/ngsdownloader-linux-amd64 .
+          VERSION="$VERSION" python3 - <<'PY'
+          import os,hashlib,json,pathlib
+          p=pathlib.Path('dist')
+          assets={}
+          for key in ('windows-amd64','linux-amd64'):
+              f=p/('ngsdownloader-'+key+('.exe' if key.startswith('windows') else ''))
+              assets[key]={'file':f.name,'sha256':hashlib.sha256(f.read_bytes()).hexdigest(),'size':f.stat().st_size}
+          (p/'manifest.json').write_text(json.dumps({'version':os.environ['VERSION'],'assets':assets},indent=2)+'\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ngsdownloader-build
+          path: dist/
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    needs: test-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ngsdownloader-build
+          path: dist
+      - name: Release after successful tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            if ! gh release view v0.1.0-preview --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release create v0.1.0-preview dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "NGS Downloader 0.1.0 — Pilot" --notes "Pilot: sentetik testler; gerçek GenCloudDrive ve Windows çalışma testi henüz yapılmadı."
+            fi
+          else
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "NGS Downloader $GITHUB_REF_NAME" --generate-notes
+          fi

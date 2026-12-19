@@ -1,0 +1,7 @@
+dist/
+*.exe
+*.part
+_NGS_GO_STATE/
+*.log
+.ngs-update-*
+.ngs-install-*
