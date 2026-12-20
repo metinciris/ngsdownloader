@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 )
 
@@ -26,3 +29,19 @@ func publishNoReplace(from, to string) error {
 	return nil
 }
 func openBrowser(address string) error { return exec.Command("xdg-open", address).Start() }
+
+func chooseFolder(ctx context.Context, initial string) (string, error) {
+	args := []string{"--file-selection", "--directory", "--title=NGS Downloader"}
+	if initial != "" {
+		args = append(args, "--filename="+strings.TrimRight(initial, "/")+"/")
+	}
+	b, e := exec.CommandContext(ctx, "zenity", args...).Output()
+	var exit *exec.ExitError
+	if errors.As(e, &exit) && exit.ExitCode() == 1 && ctx.Err() == nil {
+		return "", nil
+	}
+	if e != nil {
+		return "", e
+	}
+	return strings.TrimSuffix(string(b), "\n"), nil
+}

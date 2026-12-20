@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -368,6 +369,9 @@ func transfer(ctx context.Context, client *http.Client, j *job, ep endpoint, rf 
 			}
 		}
 	}()
+	// Coalesce TLS/body reads into larger disk writes without changing 64 MiB checkpoints.
+	// Only one bounded buffer per active connection; no extra network connections.
+	buffered := bufio.NewWriterSize(io.Discard, 512<<10)
 	for offset < rf.Size {
 		count := rf.Size - offset
 		if count > blockSize {
@@ -375,7 +379,15 @@ func transfer(ctx context.Context, client *http.Client, j *job, ep endpoint, rf 
 		}
 		h := sha256.New()
 		w := countedWriter{w: io.MultiWriter(part, h), fn: func(n int64) { last.Store(time.Now().UnixNano()); j.netBytes.Add(n) }}
-		n, e := io.CopyN(w, resp.Body, count)
+		buffered.Reset(w)
+		n, e := io.CopyN(buffered, resp.Body, count)
+		if e == nil && n == count {
+			if err := buffered.Flush(); err != nil {
+				return fmt.Errorf("Disk yazımı başarısız: %w", err)
+			}
+		} else {
+			buffered.Reset(io.Discard)
+		}
 		if e != nil || n != count {
 			if te := part.Truncate(offset); te != nil {
 				return errors.New("Disk kesinti kaydı güvenli biçimde kısaltılamadı")
@@ -407,6 +419,93 @@ func transfer(ctx context.Context, client *http.Client, j *job, ep endpoint, rf 
 	c.Complete = true
 	return saveCheckpoint(dir, c)
 }
+
+// A small file left by another downloader has no local checkpoint. Compare
+// with the current source without touching the target or retransferring large reads.
+const smallReferenceLimit int64 = 2 << 20
+
+func readSmallReference(ctx context.Context, client *http.Client, j *job, ep endpoint, rf remoteFile) ([]byte, error) {
+	if rf.Size < 0 || rf.Size > smallReferenceLimit {
+		return nil, errors.New("Karşılaştırma dosyası boyut sınırını aşıyor")
+	}
+	if e := j.gate.acquire(ctx); e != nil {
+		return nil, e
+	}
+	defer j.gate.release()
+	rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	req, e := request(rctx, "GET", rf.URL, ep, nil)
+	if e != nil {
+		return nil, e
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		return nil, retryErr{"Kaynak karşılaştırma bağlantısı kesildi", false}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 429 || resp.StatusCode == 503 {
+		j.gate.block(retryAfter(resp.Header.Get("Retry-After")))
+		return nil, retryErr{fmt.Sprintf("Sunucu koruması HTTP %d", resp.StatusCode), true}
+	}
+	if resp.StatusCode >= 500 {
+		return nil, retryErr{fmt.Sprintf("Sunucu HTTP %d", resp.StatusCode), false}
+	}
+	if e = verifyRange(resp, 0, rf.Size); e != nil {
+		return nil, e
+	}
+	if tag := resp.Header.Get("ETag"); rf.ETag != "" && tag != "" && tag != rf.ETag {
+		return nil, errors.New("Kaynak ETag değişti; mevcut dosya korunuyor")
+	}
+	data, e := io.ReadAll(io.LimitReader(resp.Body, rf.Size+1))
+	j.netBytes.Add(int64(len(data)))
+	if e != nil || int64(len(data)) < rf.Size {
+		return nil, retryErr{"Kaynak karşılaştırma aktarımı eksik", false}
+	}
+	if int64(len(data)) != rf.Size {
+		return nil, errors.New("Kaynak beklenen boyutu aştı")
+	}
+	return data, nil
+}
+
+func compareExistingSmall(ctx context.Context, client *http.Client, j *job, ep endpoint, rf remoteFile, target string) (string, error) {
+	// Use exactly the same shared connection limiter and backoff as normal downloads.
+	for n := 0; n < 6; n++ {
+		if e := ctx.Err(); e != nil {
+			return "", e
+		}
+		data, e := readSmallReference(ctx, client, j, ep, rf)
+		if e == nil {
+			// This is an independent full-source comparison, not an inferred checksum.
+			// Keep the original remote metadata/checkpoint identity unchanged.
+			h := sha256.Sum256(data)
+			ref := rf
+			ref.Hashes = map[string]string{"sha256": hex.EncodeToString(h[:])}
+			sha, _, err := verifyFile(ctx, target, ref, nil)
+			if err != nil {
+				return "", fmt.Errorf("Mevcut dosya kaynakla eşleşmedi; üzerine yazılmadı: %w", err)
+			}
+			return sha, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		var transient retryErr
+		if !errors.As(e, &transient) {
+			return "", e
+		}
+		if n == 5 {
+			return "", errors.New("Kaynak karşılaştırma tekrar sınırı doldu; mevcut dosya korundu")
+		}
+		if !transient.rate {
+			j.gate.problem()
+			if e = sleep(ctx, time.Duration(1<<n)*time.Second); e != nil {
+				return "", e
+			}
+		}
+	}
+	return "", errors.New("Kaynak karşılaştırma tamamlanamadı")
+}
+
 func downloadOne(ctx context.Context, client *http.Client, j *job, ep endpoint, rf remoteFile, root, state, source string, metadata bool) (fileStatus, error) {
 	out := fileStatus{Rel: rf.Rel, Size: rf.Size, State: "Bekliyor"}
 	target, e := safeTarget(root, rf.Rel)
@@ -436,8 +535,25 @@ func downloadOne(ctx context.Context, client *http.Client, j *job, ep endpoint, 
 				blocks = []blockRecord{}
 			}
 		}
-		if len(rf.Hashes) == 0 && blocks == nil {
-			return out, errors.New("Mevcut dosyanın kaynak checksum/checkpoint kaydı yok; üzerine yazılmadı")
+		if len(rf.Hashes) == 0 && (blocks == nil || metadata && !strongETag(rf.ETag)) {
+			if st.Size() != rf.Size {
+				return out, errors.New("Mevcut dosya kaynak boyutuyla uyuşmuyor; üzerine yazılmadı")
+			}
+			if rf.Size > smallReferenceLimit || (!metadata && isGzip(rf.Rel)) {
+				return out, errors.New("Mevcut dosyanın kaynak checksum/checkpoint kaydı yok; üzerine yazılmadı")
+			}
+			out.State = "Kaynakla karşılaştırılıyor"
+			j.setFile(out)
+			sha, err := compareExistingSmall(ctx, client, j, ep, rf, target)
+			if err != nil {
+				return out, err
+			}
+			out.Bytes = rf.Size
+			out.SHA = sha
+			out.Source = true
+			out.State = "Doğrulandı"
+			out.Note = "Mevcut küçük dosya kaynakla birebir eşleşti"
+			return out, nil
 		}
 		sha, verified, e := verifyFile(ctx, target, rf, blocks)
 		if e != nil {
@@ -562,6 +678,10 @@ func downloadOne(ctx context.Context, client *http.Client, j *job, ep endpoint, 
 	}
 	return out, nil
 }
+func transferStateDir(root string) string {
+	return filepath.Join(filepath.Dir(root), "_NGS_GO_STATE", digestString(strings.ToLower(root))[:24])
+}
+
 func runJob(ctx context.Context, j *job, s share, dest string) {
 	defer j.cancel()
 	go j.track(ctx)
@@ -588,7 +708,7 @@ func runJob(ctx context.Context, j *job, s share, dest string) {
 		j.setState("Hata", "Hedef klasör açılamadı")
 		return
 	}
-	state := filepath.Join(filepath.Dir(root), "_NGS_GO_STATE", digestString(strings.ToLower(root))[:24])
+	state := transferStateDir(root)
 	if e = os.MkdirAll(state, 0700); e != nil {
 		j.setState("Hata", "İlerleme klasörü açılamadı")
 		return
@@ -654,6 +774,9 @@ func runJob(ctx context.Context, j *job, s share, dest string) {
 		}
 	}
 	j.setState("İndiriliyor", "Gerçek veri akışı; doğruluk kontrolü etkin")
+	// Schedule large files first, so a pool is less likely to finish with one slow
+	// remaining BAM. Sidecars have already been fetched and validated above.
+	sort.SliceStable(files, func(i, k int) bool { return files[i].Size > files[k].Size })
 	queue := make(chan remoteFile)
 	var workers sync.WaitGroup
 	for w := 0; w < 4; w++ {

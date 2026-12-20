@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -19,10 +20,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-var version = "0.1.0"
+var version = "0.1.3"
 
 //go:embed web/index.html
 var indexHTML string
@@ -33,6 +35,9 @@ type app struct {
 	current             *job
 	gate                *limiter
 	origin, host, token string
+	picking             atomic.Bool
+	pickFolder          func(context.Context, string) (string, error)
+	run                 func(context.Context, *job, share, string)
 }
 
 func newApp(host string) *app {
@@ -40,7 +45,7 @@ func newApp(host string) *app {
 	if _, e := rand.Read(b); e != nil {
 		panic(e)
 	}
-	return &app{gate: persistentLimiter(), host: host, origin: "http://" + host, token: hex.EncodeToString(b)}
+	return &app{gate: persistentLimiter(), host: host, origin: "http://" + host, token: hex.EncodeToString(b), pickFolder: chooseFolder, run: runJob}
 }
 func (a *app) guarded(w http.ResponseWriter, r *http.Request) bool {
 	if r.Host != a.host {
@@ -84,6 +89,50 @@ func busy(j *job) bool {
 	defer j.mu.Unlock()
 	return j.state == "Taranıyor" || j.state == "İndiriliyor"
 }
+
+// Inspect only local directory metadata before initiating any remote request.
+// Existing destination contents or a previous state directory require explicit consent.
+func destinationStatus(dest string) (containsFiles, previousState bool, err error) {
+	root := filepath.Clean(dest)
+	st, e := os.Stat(root)
+	if e == nil {
+		if !st.IsDir() {
+			return false, false, errors.New("Hedef bir klasör değil")
+		}
+		root, e = filepath.EvalSymlinks(root)
+		if e != nil {
+			return false, false, e
+		}
+		f, e := os.Open(root)
+		if e != nil {
+			return false, false, e
+		}
+		entries, readErr := f.ReadDir(1)
+		f.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return false, false, readErr
+		}
+		containsFiles = len(entries) > 0
+	} else if !os.IsNotExist(e) {
+		return false, false, e
+	} else {
+		// Resolve a present (possibly symlinked) parent before looking for previous state.
+		if parent, e := filepath.EvalSymlinks(filepath.Dir(root)); e == nil {
+			root = filepath.Join(parent, filepath.Base(root))
+		}
+	}
+	st, e = os.Stat(transferStateDir(root))
+	if e == nil {
+		if !st.IsDir() {
+			return false, false, errors.New("Aktarım kayıt yolu klasör değil")
+		}
+		previousState = true
+	} else if !os.IsNotExist(e) {
+		return false, false, e
+	}
+	return containsFiles, previousState, nil
+}
+
 func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !a.guarded(w, r) {
 		return
@@ -109,15 +158,46 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sendJSON(w, j.snapshot())
+	case "/api/folder":
+		if !a.authorized(w, r) {
+			return
+		}
+		var req struct {
+			Initial string `json:"initial"`
+		}
+		if e := decodeJSON(w, r, &req); e != nil {
+			http.Error(w, "Geçersiz klasör isteği", 400)
+			return
+		}
+		if !a.picking.CompareAndSwap(false, true) {
+			http.Error(w, "Klasör seçim penceresi zaten açık", 409)
+			return
+		}
+		defer a.picking.Store(false)
+		// A native dialog may take longer than the ordinary request timeout.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+		defer cancel()
+		path, e := a.pickFolder(ctx, req.Initial)
+		if e != nil {
+			http.Error(w, "Klasör seçici açılamadı veya zaman aşımına uğradı. Yolu elle girebilirsiniz.", 500)
+			return
+		}
+		if path != "" && !filepath.IsAbs(path) {
+			http.Error(w, "Geçersiz klasör", 400)
+			return
+		}
+		sendJSON(w, map[string]string{"path": path})
 	case "/api/start":
 		if !a.authorized(w, r) {
 			return
 		}
 		var req struct {
-			Share    string `json:"share"`
-			Password string `json:"password"`
-			Dest     string `json:"dest"`
-			Mode     int    `json:"mode"`
+			Share           string `json:"share"`
+			Password        string `json:"password"`
+			Dest            string `json:"dest"`
+			Mode            int    `json:"mode"`
+			ConfirmExisting bool   `json:"confirm_existing"`
 		}
 		if e := decodeJSON(w, r, &req); e != nil || !modeOK(req.Mode) || !filepath.IsAbs(req.Dest) {
 			http.Error(w, "Geçerli bağlantı modu ve mutlak hedef klasör gerekli", 400)
@@ -134,11 +214,21 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Aktif iş var; mevcut işi güvenli durdurun", 409)
 			return
 		}
+		dest := filepath.Clean(req.Dest)
+		hasFiles, hasState, e := destinationStatus(dest)
+		if e != nil {
+			http.Error(w, "Hedef klasör veya önceki aktarım kayıtları kontrol edilemedi", 400)
+			return
+		}
+		if (hasFiles || hasState) && !req.ConfirmExisting {
+			sendJSON(w, map[string]bool{"ok": false, "confirmation_required": true, "existing_files": hasFiles, "previous_state": hasState})
+			return
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		a.gate.set(req.Mode)
 		j := &job{state: "Taranıyor", message: "Uzak dosyalar listeleniyor", files: map[string]fileStatus{}, gate: a.gate, cancel: cancel}
 		a.current = j
-		go runJob(ctx, j, s, filepath.Clean(req.Dest))
+		go a.run(ctx, j, s, dest)
 		sendJSON(w, map[string]bool{"ok": true})
 	case "/api/mode":
 		if !a.authorized(w, r) {
@@ -186,6 +276,7 @@ func main() {
 		return
 	}
 	if !*noUpdate {
+		fmt.Println("Güncelleme kontrol ediliyor…")
 		if checkUpdate() {
 			return
 		}
@@ -198,7 +289,11 @@ func main() {
 	server := &http.Server{Handler: a, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	fmt.Printf("NGS Downloader Web %s\nYerel panel: %s\nTarayıcı kapansa da işlem devam eder. Güvenli durdurmak için paneli kullanın.\n", version, a.origin)
 	if !*noBrowser {
-		_ = openBrowser(a.origin)
+		go func() {
+			if err := openBrowser(a.origin); err != nil {
+				log.Printf("Tarayıcı açılamadı. Bu adresi tarayıcıda açın: %s", a.origin)
+			}
+		}()
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()

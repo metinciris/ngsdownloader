@@ -86,7 +86,7 @@ func updaterClient() *http.Client {
 }
 func checkUpdate() bool {
 	// Fixed trusted public project only; no credentials, share links or patient data are transmitted.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	client := updaterClient()
 	assetKey := runtime.GOOS + "-" + runtime.GOARCH
@@ -103,6 +103,7 @@ func checkUpdate() bool {
 		return false
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 64<<10+1))
+	resp.Body.Close()
 	if e != nil || len(b) > 64<<10 {
 		return false
 	}
@@ -144,7 +145,9 @@ func checkUpdate() bool {
 			os.Remove(name)
 		}
 	}()
-	req, e = http.NewRequestWithContext(ctx, "GET", releaseBase+"/download/v"+strings.TrimPrefix(m.Version, "v")+"/"+a.File, nil)
+	downloadCtx, downloadCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer downloadCancel()
+	req, e = http.NewRequestWithContext(downloadCtx, "GET", releaseBase+"/download/v"+strings.TrimPrefix(m.Version, "v")+"/"+a.File, nil)
 	if e != nil {
 		return false
 	}
