@@ -419,6 +419,93 @@ func transfer(ctx context.Context, client *http.Client, j *job, ep endpoint, rf 
 	c.Complete = true
 	return saveCheckpoint(dir, c)
 }
+
+// A small file left by another downloader has no local checkpoint. Compare
+// with the current source without touching the target or retransferring large reads.
+const smallReferenceLimit int64 = 2 << 20
+
+func readSmallReference(ctx context.Context, client *http.Client, j *job, ep endpoint, rf remoteFile) ([]byte, error) {
+	if rf.Size < 0 || rf.Size > smallReferenceLimit {
+		return nil, errors.New("Karşılaştırma dosyası boyut sınırını aşıyor")
+	}
+	if e := j.gate.acquire(ctx); e != nil {
+		return nil, e
+	}
+	defer j.gate.release()
+	rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	req, e := request(rctx, "GET", rf.URL, ep, nil)
+	if e != nil {
+		return nil, e
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		return nil, retryErr{"Kaynak karşılaştırma bağlantısı kesildi", false}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 429 || resp.StatusCode == 503 {
+		j.gate.block(retryAfter(resp.Header.Get("Retry-After")))
+		return nil, retryErr{fmt.Sprintf("Sunucu koruması HTTP %d", resp.StatusCode), true}
+	}
+	if resp.StatusCode >= 500 {
+		return nil, retryErr{fmt.Sprintf("Sunucu HTTP %d", resp.StatusCode), false}
+	}
+	if e = verifyRange(resp, 0, rf.Size); e != nil {
+		return nil, e
+	}
+	if tag := resp.Header.Get("ETag"); rf.ETag != "" && tag != "" && tag != rf.ETag {
+		return nil, errors.New("Kaynak ETag değişti; mevcut dosya korunuyor")
+	}
+	data, e := io.ReadAll(io.LimitReader(resp.Body, rf.Size+1))
+	j.netBytes.Add(int64(len(data)))
+	if e != nil || int64(len(data)) < rf.Size {
+		return nil, retryErr{"Kaynak karşılaştırma aktarımı eksik", false}
+	}
+	if int64(len(data)) != rf.Size {
+		return nil, errors.New("Kaynak beklenen boyutu aştı")
+	}
+	return data, nil
+}
+
+func compareExistingSmall(ctx context.Context, client *http.Client, j *job, ep endpoint, rf remoteFile, target string) (string, error) {
+	// Use exactly the same shared connection limiter and backoff as normal downloads.
+	for n := 0; n < 6; n++ {
+		if e := ctx.Err(); e != nil {
+			return "", e
+		}
+		data, e := readSmallReference(ctx, client, j, ep, rf)
+		if e == nil {
+			// This is an independent full-source comparison, not an inferred checksum.
+			// Keep the original remote metadata/checkpoint identity unchanged.
+			h := sha256.Sum256(data)
+			ref := rf
+			ref.Hashes = map[string]string{"sha256": hex.EncodeToString(h[:])}
+			sha, _, err := verifyFile(ctx, target, ref, nil)
+			if err != nil {
+				return "", fmt.Errorf("Mevcut dosya kaynakla eşleşmedi; üzerine yazılmadı: %w", err)
+			}
+			return sha, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		var transient retryErr
+		if !errors.As(e, &transient) {
+			return "", e
+		}
+		if n == 5 {
+			return "", errors.New("Kaynak karşılaştırma tekrar sınırı doldu; mevcut dosya korundu")
+		}
+		if !transient.rate {
+			j.gate.problem()
+			if e = sleep(ctx, time.Duration(1<<n)*time.Second); e != nil {
+				return "", e
+			}
+		}
+	}
+	return "", errors.New("Kaynak karşılaştırma tamamlanamadı")
+}
+
 func downloadOne(ctx context.Context, client *http.Client, j *job, ep endpoint, rf remoteFile, root, state, source string, metadata bool) (fileStatus, error) {
 	out := fileStatus{Rel: rf.Rel, Size: rf.Size, State: "Bekliyor"}
 	target, e := safeTarget(root, rf.Rel)
@@ -448,8 +535,25 @@ func downloadOne(ctx context.Context, client *http.Client, j *job, ep endpoint, 
 				blocks = []blockRecord{}
 			}
 		}
-		if len(rf.Hashes) == 0 && blocks == nil {
-			return out, errors.New("Mevcut dosyanın kaynak checksum/checkpoint kaydı yok; üzerine yazılmadı")
+		if len(rf.Hashes) == 0 && (blocks == nil || metadata && !strongETag(rf.ETag)) {
+			if st.Size() != rf.Size {
+				return out, errors.New("Mevcut dosya kaynak boyutuyla uyuşmuyor; üzerine yazılmadı")
+			}
+			if rf.Size > smallReferenceLimit || (!metadata && isGzip(rf.Rel)) {
+				return out, errors.New("Mevcut dosyanın kaynak checksum/checkpoint kaydı yok; üzerine yazılmadı")
+			}
+			out.State = "Kaynakla karşılaştırılıyor"
+			j.setFile(out)
+			sha, err := compareExistingSmall(ctx, client, j, ep, rf, target)
+			if err != nil {
+				return out, err
+			}
+			out.Bytes = rf.Size
+			out.SHA = sha
+			out.Source = true
+			out.State = "Doğrulandı"
+			out.Note = "Mevcut küçük dosya kaynakla birebir eşleşti"
+			return out, nil
 		}
 		sha, verified, e := verifyFile(ctx, target, rf, blocks)
 		if e != nil {

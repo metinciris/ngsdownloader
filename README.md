@@ -1,6 +1,6 @@
 # NGS Downloader — Go / Yerel web paneli
 
-GenCloudDrive paylaşım klasörleri için ayrı, bağımsız **pilot v0.1.1**. Önce doğruluk, ardından kesintiye dayanıklılık ve sunucuya zarar vermeden hız. Eski Python tabanlı NGS indiriciyi değiştirmez.
+GenCloudDrive paylaşım klasörleri için ayrı, bağımsız **pilot v0.1.2**. Önce doğruluk, ardından kesintiye dayanıklılık ve sunucuya zarar vermeden hız. Eski Python tabanlı NGS indiriciyi değiştirmez.
 
 ## Windows 10/11 ve Linux (64 bit)
 
@@ -17,6 +17,7 @@ GenCloudDrive paylaşım klasörleri için ayrı, bağımsız **pilot v0.1.1**. 
 - Devam için HTTP 206, kesin Content-Range ve bilinen kaynak kimliği (güçlü ETag veya kaynak checksum) gereklidir. Kaynak değişmişse eski parçalar korunur. 
 - Tam dosya yeniden ağdan indirilmez. Yerel diskte tek tam okuma ile kaynak checksum, SHA-256 blokları ve sıkıştırılmış GZIP/BGZF dosyalarında CRC denetlenir. BAM içeriğinin klinik/biyoinformatik geçerliliği ayrıca değerlendirilmelidir.
 - Kaynak checksum olmayan dosyalar **Yerel bütünlük OK** olarak etiketlenir; bunlar bağımsız kaynak doğrulaması sayılmaz. Kaynak checksum dosyasının kendisi kontrol kaydı olarak işaretlenir.
+- Önceki indiricinin hedefinde mevcut olan checksum, rapor ve diğer küçük dosyalar (en fazla 2 MiB) kaynak checksum/checkpoint yoksa gerçek kaynak içeriğiyle birebir karşılaştırılır. Eşleşen dosyalar yerinde kalır; çelişen dosyalar değiştirilmez. Büyük FASTQ/BAM dosyaları yeniden indirilmeden kaynak checksum ve yerel CRC ile kontrol edilir; doğrulanamazsa üzerine yazılmaz.
 - Doğrulama hatası olan dosya nihai hedefe taşınmaz. Mevcut dosya üzerine yazılmaz. Çelişkili kaynak veya yanlış checksum durumunda parçalar korunur; bu pilotta otomatik silip baştan indirme yoktur. İnceleme sonrası yeni hedef ile yeniden denenebilir.
 - `_NGS_GO_STATE` klasörü hedefin yanında yerel kalır. Devam edilecekse silinmemelidir. Hedef ve kayıt aynı disk biriminde olmalıdır.
 

@@ -23,7 +23,7 @@ import (
 	"time"
 )
 
-var version = "0.1.1"
+var version = "0.1.2"
 
 //go:embed web/index.html
 var indexHTML string

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/md5"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -282,5 +283,138 @@ func TestBufferedTransferMultiBlock(t *testing.T) {
 	cp, ok, e := loadCheckpoint(filepath.Join(state, digestString(rf.Rel)))
 	if e != nil || !ok || !cp.Complete || len(cp.Blocks) != 2 || cp.Blocks[0].Size != blockSize || cp.Blocks[1].Size != 777777 {
 		t.Fatal("checkpoint compatibility lost")
+	}
+}
+
+func TestExistingSidecarAndFastqFromOtherDownloader(t *testing.T) {
+	root, state := t.TempDir(), t.TempDir()
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write([]byte("@synthetic\nACGT\n+\n!!!!\n"))
+	if e := zw.Close(); e != nil {
+		t.Fatal(e)
+	}
+	reads := gz.Bytes()
+	md5sum := fmt.Sprintf("%x", md5.Sum(reads))
+	rel := "synthetic_1.fq.gz"
+	sidecar := []byte(md5sum + "  /vendor/export/" + rel + "\n")
+	report := []byte("<html>synthetic report</html>")
+	for name, data := range map[string][]byte{rel: reads, rel + ".md5sum": sidecar, "report.html": report} {
+		if e := os.WriteFile(filepath.Join(root, name), data, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var sideGets, dataGets, reportGets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", "\"version1\"")
+		switch r.URL.Path {
+		case "/side":
+			sideGets.Add(1)
+			_, _ = w.Write(sidecar)
+		case "/data":
+			dataGets.Add(1)
+			_, _ = w.Write(reads)
+		case "/report":
+			reportGets.Add(1)
+			_, _ = w.Write(report)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	j := testJob()
+	src := "synthetic-source"
+	sc := makeRF(srv.URL+"/side", rel+".md5sum", sidecar)
+	sc.Hashes = nil
+	st, e := downloadOne(context.Background(), srv.Client(), j, endpoint{}, sc, root, state, src, true)
+	if e != nil || !st.Source || sideGets.Load() != 1 {
+		t.Fatalf("existing checksum: %+v %v", st, e)
+	}
+	v, e := parseSidecar(filepath.Join(root, sc.Rel), rel, "md5")
+	if e != nil || v != md5sum {
+		t.Fatalf("checksum parse: %s %v", v, e)
+	}
+	rf := makeRF(srv.URL+"/data", rel, reads)
+	rf.Hashes = map[string]string{"md5": v}
+	st, e = downloadOne(context.Background(), srv.Client(), j, endpoint{}, rf, root, state, src, false)
+	if e != nil || !st.Source || dataGets.Load() != 0 {
+		t.Fatalf("existing reads were downloaded or not verified: %+v %v", st, e)
+	}
+	rep := makeRF(srv.URL+"/report", "report.html", report)
+	rep.Hashes = nil
+	st, e = downloadOne(context.Background(), srv.Client(), j, endpoint{}, rep, root, state, src, false)
+	if e != nil || !st.Source || reportGets.Load() != 1 {
+		t.Fatalf("existing report: %+v %v", st, e)
+	}
+	for name, expected := range map[string][]byte{rel: reads, rel + ".md5sum": sidecar, "report.html": report} {
+		got, e := os.ReadFile(filepath.Join(root, name))
+		if e != nil || !bytes.Equal(got, expected) {
+			t.Fatalf("existing file modified: %s", name)
+		}
+	}
+}
+
+func TestExistingSidecarMismatchPreserved(t *testing.T) {
+	root, state := t.TempDir(), t.TempDir()
+	remote := []byte("0123456789abcdef0123456789abcdef  sample.gz\n")
+	local := []byte("0123456789abcdef0123456789abcde0  sample.gz\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(remote) }))
+	defer srv.Close()
+	rf := makeRF(srv.URL, "sample.gz.md5sum", remote)
+	rf.Hashes = nil
+	target := filepath.Join(root, rf.Rel)
+	if e := os.WriteFile(target, local, 0600); e != nil {
+		t.Fatal(e)
+	}
+	st, e := downloadOne(context.Background(), srv.Client(), testJob(), endpoint{}, rf, root, state, "s", true)
+	if e == nil || st.Source {
+		t.Fatal("mismatched local checksum accepted")
+	}
+	got, e := os.ReadFile(target)
+	if e != nil || !bytes.Equal(got, local) {
+		t.Fatal("mismatched file was overwritten")
+	}
+}
+
+func TestUnknownLargeAndCompressedFilesNeverRedownloaded(t *testing.T) {
+	root, state := t.TempDir(), t.TempDir()
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { gets.Add(1); w.WriteHeader(500) }))
+	defer srv.Close()
+	for _, rf := range []remoteFile{
+		{Rel: "large.txt", URL: srv.URL, Size: smallReferenceLimit + 1},
+		{Rel: "reads.fq.gz", URL: srv.URL, Size: 1024},
+	} {
+		f, e := os.Create(filepath.Join(root, rf.Rel))
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = f.Truncate(rf.Size); e != nil {
+			t.Fatal(e)
+		}
+		f.Close()
+		if _, e = downloadOne(context.Background(), srv.Client(), testJob(), endpoint{}, rf, root, state, "s", false); e == nil {
+			t.Fatal("unverified file accepted")
+		}
+	}
+	if gets.Load() != 0 {
+		t.Fatal("unverified large/compressed file fetched again")
+	}
+}
+
+func TestSmallComparisonRateLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "1200")
+		w.WriteHeader(429)
+	}))
+	defer srv.Close()
+	j := testJob()
+	rf := makeRF(srv.URL, "small.md5sum", []byte("synthetic"))
+	if _, e := readSmallReference(context.Background(), srv.Client(), j, endpoint{}, rf); e == nil {
+		t.Fatal("expected server protection")
+	}
+	_, limit, until := j.gate.state()
+	if limit != 1 || until < time.Now().Add(19*time.Minute).Unix() {
+		t.Fatal("small comparison did not honor cooldown")
 	}
 }
