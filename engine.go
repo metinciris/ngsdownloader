@@ -678,6 +678,10 @@ func downloadOne(ctx context.Context, client *http.Client, j *job, ep endpoint, 
 	}
 	return out, nil
 }
+func transferStateDir(root string) string {
+	return filepath.Join(filepath.Dir(root), "_NGS_GO_STATE", digestString(strings.ToLower(root))[:24])
+}
+
 func runJob(ctx context.Context, j *job, s share, dest string) {
 	defer j.cancel()
 	go j.track(ctx)
@@ -704,7 +708,7 @@ func runJob(ctx context.Context, j *job, s share, dest string) {
 		j.setState("Hata", "Hedef klasör açılamadı")
 		return
 	}
-	state := filepath.Join(filepath.Dir(root), "_NGS_GO_STATE", digestString(strings.ToLower(root))[:24])
+	state := transferStateDir(root)
 	if e = os.MkdirAll(state, 0700); e != nil {
 		j.setState("Hata", "İlerleme klasörü açılamadı")
 		return

@@ -1,6 +1,6 @@
 # NGS Downloader — Go / Yerel web paneli
 
-GenCloudDrive paylaşım klasörleri için ayrı, bağımsız **pilot v0.1.2**. Önce doğruluk, ardından kesintiye dayanıklılık ve sunucuya zarar vermeden hız. Eski Python tabanlı NGS indiriciyi değiştirmez.
+GenCloudDrive paylaşım klasörleri için ayrı, bağımsız **pilot v0.1.3**. Önce doğruluk, ardından kesintiye dayanıklılık ve sunucuya zarar vermeden hız. Eski Python tabanlı NGS indiriciyi değiştirmez.
 
 ## Windows 10/11 ve Linux (64 bit)
 
@@ -8,7 +8,8 @@ GenCloudDrive paylaşım klasörleri için ayrı, bağımsız **pilot v0.1.2**. 
 2. Windows'ta `ngsdownloader-windows-amd64.exe` dosyasını yazma izniniz olan bir kullanıcı klasörüne koyup çalıştırın (Python kurulumu gerekmez). Linux'ta `chmod +x ngsdownloader-linux-amd64` ve ardından çalıştırın.
 3. Varsayılan tarayıcınızda yerel panel açılır. GenCloudDrive paylaşım adresini, varsa paylaşım parolasını, hedef klasörü **Klasör seç…** düğmesi ile seçin veya yolu elle girin. Windows seçici yerel PowerShell/WinForms kullanır; Linux’ta zenity bulunmalıdır.
 4. Otomatik bağlantı modunu seçin veya 1–4 bağlantı arasından manuel seçim yapın. Aktarım sırasında değiştirebilirsiniz.
-5. Durdurup yeniden çalıştırdığınızda aynı kaynak bağlantısı ve hedef klasörle devam edin. Tarayıcıyı kapatmak indirmeyi durdurmaz. Programı kapatmadan önce panelden durdurmak önerilir.
+5. Hedef klasör doluysa veya eski aktarım kayıtları varsa başlamadan önce **Doğrula ve devam et** veya **Yeni klasör seç** seçeneği gösterilir. Onaysız aktarım başlamaz; mevcut dosyalar otomatik silinmez veya değiştirilmez.
+6. Durdurup yeniden çalıştırdığınızda aynı kaynak bağlantısı ve hedef klasörle devam edin. Tarayıcıyı kapatmak indirmeyi durdurmaz. Programı kapatmadan önce panelden durdurmak önerilir.
 
 ## Doğruluk ve kesinti yönetimi
 

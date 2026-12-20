@@ -418,3 +418,104 @@ func TestSmallComparisonRateLimit(t *testing.T) {
 		t.Fatal("small comparison did not honor cooldown")
 	}
 }
+
+func TestDestinationConfirmationRequired(t *testing.T) {
+	base := t.TempDir()
+	for _, tc := range []struct {
+		name                  string
+		files, state, missing bool
+	}{
+		{"empty", false, false, false},
+		{"existing", true, false, false},
+		{"state-only", false, true, false},
+		{"both", true, true, false},
+		{"new", false, false, true},
+		{"deleted-target-state", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := filepath.Join(base, tc.name)
+			if !tc.missing {
+				if e := os.MkdirAll(dest, 0700); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if tc.files {
+				if e := os.WriteFile(filepath.Join(dest, "synthetic.txt"), []byte("preserve"), 0600); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if tc.state {
+				if e := os.MkdirAll(transferStateDir(dest), 0700); e != nil {
+					t.Fatal(e)
+				}
+				if e := os.WriteFile(filepath.Join(transferStateDir(dest), "record"), []byte("synthetic"), 0600); e != nil {
+					t.Fatal(e)
+				}
+			}
+			// The test overrides the remote job so no real network request is ever made.
+			a := newApp("127.0.0.1:12345")
+			started := make(chan string, 2)
+			a.run = func(ctx context.Context, j *job, s share, dir string) {
+				started <- dir
+				j.setState("Tamamlandı", "synthetic")
+				j.cancel()
+			}
+			send := func(confirm bool) map[string]bool {
+				b, _ := json.Marshal(map[string]any{"share": "https://genclouddrive.com/index.php/s/synthetic", "dest": dest, "mode": 0, "confirm_existing": confirm})
+				req := httptest.NewRequest("POST", a.origin+"/api/start", bytes.NewReader(b))
+				req.Header.Set("Origin", a.origin)
+				req.Header.Set("X-NGS-Token", a.token)
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				a.ServeHTTP(w, req)
+				var result map[string]bool
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+					t.Fatalf("start response: %d %s", w.Code, w.Body.String())
+				}
+				return result
+			}
+			r := send(false)
+			if tc.files || tc.state {
+				if r["ok"] || !r["confirmation_required"] || r["existing_files"] != tc.files || r["previous_state"] != tc.state {
+					t.Fatalf("incorrect prompt: %+v", r)
+				}
+				if a.current != nil {
+					t.Fatal("job started without confirmation")
+				}
+				select {
+				case <-started:
+					t.Fatal("runner called without confirmation")
+				default:
+				}
+				r = send(true)
+			}
+			if !r["ok"] {
+				t.Fatalf("job not accepted: %+v", r)
+			}
+			select {
+			case got := <-started:
+				if got != dest {
+					t.Fatal("wrong destination")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("runner not called")
+			}
+			if tc.files {
+				data, e := os.ReadFile(filepath.Join(dest, "synthetic.txt"))
+				if e != nil || string(data) != "preserve" {
+					t.Fatal("existing file was modified")
+				}
+			}
+		})
+	}
+}
+
+func TestDestinationRejectsFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "not-a-folder")
+	if e := os.WriteFile(p, []byte("x"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, _, e := destinationStatus(p); e == nil {
+		t.Fatal("file accepted as destination")
+	}
+}

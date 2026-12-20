@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -23,7 +24,7 @@ import (
 	"time"
 )
 
-var version = "0.1.2"
+var version = "0.1.3"
 
 //go:embed web/index.html
 var indexHTML string
@@ -36,6 +37,7 @@ type app struct {
 	origin, host, token string
 	picking             atomic.Bool
 	pickFolder          func(context.Context, string) (string, error)
+	run                 func(context.Context, *job, share, string)
 }
 
 func newApp(host string) *app {
@@ -43,7 +45,7 @@ func newApp(host string) *app {
 	if _, e := rand.Read(b); e != nil {
 		panic(e)
 	}
-	return &app{gate: persistentLimiter(), host: host, origin: "http://" + host, token: hex.EncodeToString(b), pickFolder: chooseFolder}
+	return &app{gate: persistentLimiter(), host: host, origin: "http://" + host, token: hex.EncodeToString(b), pickFolder: chooseFolder, run: runJob}
 }
 func (a *app) guarded(w http.ResponseWriter, r *http.Request) bool {
 	if r.Host != a.host {
@@ -87,6 +89,50 @@ func busy(j *job) bool {
 	defer j.mu.Unlock()
 	return j.state == "Taranıyor" || j.state == "İndiriliyor"
 }
+
+// Inspect only local directory metadata before initiating any remote request.
+// Existing destination contents or a previous state directory require explicit consent.
+func destinationStatus(dest string) (containsFiles, previousState bool, err error) {
+	root := filepath.Clean(dest)
+	st, e := os.Stat(root)
+	if e == nil {
+		if !st.IsDir() {
+			return false, false, errors.New("Hedef bir klasör değil")
+		}
+		root, e = filepath.EvalSymlinks(root)
+		if e != nil {
+			return false, false, e
+		}
+		f, e := os.Open(root)
+		if e != nil {
+			return false, false, e
+		}
+		entries, readErr := f.ReadDir(1)
+		f.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return false, false, readErr
+		}
+		containsFiles = len(entries) > 0
+	} else if !os.IsNotExist(e) {
+		return false, false, e
+	} else {
+		// Resolve a present (possibly symlinked) parent before looking for previous state.
+		if parent, e := filepath.EvalSymlinks(filepath.Dir(root)); e == nil {
+			root = filepath.Join(parent, filepath.Base(root))
+		}
+	}
+	st, e = os.Stat(transferStateDir(root))
+	if e == nil {
+		if !st.IsDir() {
+			return false, false, errors.New("Aktarım kayıt yolu klasör değil")
+		}
+		previousState = true
+	} else if !os.IsNotExist(e) {
+		return false, false, e
+	}
+	return containsFiles, previousState, nil
+}
+
 func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !a.guarded(w, r) {
 		return
@@ -147,10 +193,11 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req struct {
-			Share    string `json:"share"`
-			Password string `json:"password"`
-			Dest     string `json:"dest"`
-			Mode     int    `json:"mode"`
+			Share           string `json:"share"`
+			Password        string `json:"password"`
+			Dest            string `json:"dest"`
+			Mode            int    `json:"mode"`
+			ConfirmExisting bool   `json:"confirm_existing"`
 		}
 		if e := decodeJSON(w, r, &req); e != nil || !modeOK(req.Mode) || !filepath.IsAbs(req.Dest) {
 			http.Error(w, "Geçerli bağlantı modu ve mutlak hedef klasör gerekli", 400)
@@ -167,11 +214,21 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Aktif iş var; mevcut işi güvenli durdurun", 409)
 			return
 		}
+		dest := filepath.Clean(req.Dest)
+		hasFiles, hasState, e := destinationStatus(dest)
+		if e != nil {
+			http.Error(w, "Hedef klasör veya önceki aktarım kayıtları kontrol edilemedi", 400)
+			return
+		}
+		if (hasFiles || hasState) && !req.ConfirmExisting {
+			sendJSON(w, map[string]bool{"ok": false, "confirmation_required": true, "existing_files": hasFiles, "previous_state": hasState})
+			return
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		a.gate.set(req.Mode)
 		j := &job{state: "Taranıyor", message: "Uzak dosyalar listeleniyor", files: map[string]fileStatus{}, gate: a.gate, cancel: cancel}
 		a.current = j
-		go runJob(ctx, j, s, filepath.Clean(req.Dest))
+		go a.run(ctx, j, s, dest)
 		sendJSON(w, map[string]bool{"ok": true})
 	case "/api/mode":
 		if !a.authorized(w, r) {
