@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -211,5 +212,75 @@ func TestInputGuardsAndVersions(t *testing.T) {
 	a.ServeHTTP(w, req)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), a.token) {
 		t.Fatal("panel unavailable")
+	}
+}
+
+func TestFolderSelectionAuthenticationAndCancellation(t *testing.T) {
+	a := newApp("127.0.0.1:12345")
+	selected := t.TempDir()
+	calls := 0
+	a.pickFolder = func(ctx context.Context, initial string) (string, error) {
+		calls++
+		if initial != selected {
+			t.Errorf("initial path not passed")
+		}
+		if calls == 2 {
+			return "", nil
+		}
+		return selected, nil
+	}
+	request := func(auth bool) *httptest.ResponseRecorder {
+		data, _ := json.Marshal(map[string]string{"initial": selected})
+		req := httptest.NewRequest("POST", a.origin+"/api/folder", bytes.NewReader(data))
+		req.Header.Set("Origin", a.origin)
+		req.Header.Set("Content-Type", "application/json")
+		if auth {
+			req.Header.Set("X-NGS-Token", a.token)
+		}
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, req)
+		return w
+	}
+	if w := request(false); w.Code != 403 || calls != 0 {
+		t.Fatal("unauthorized folder selection")
+	}
+	w := request(true)
+	var got map[string]string
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got["path"] != selected {
+		t.Fatalf("folder selection response: %s", w.Body.String())
+	}
+	w = request(true)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got["path"] != "" {
+		t.Fatal("cancel not preserved")
+	}
+	a.picking.Store(true)
+	if w := request(true); w.Code != 409 || calls != 2 {
+		t.Fatal("duplicate dialog allowed")
+	}
+}
+
+func TestBufferedTransferMultiBlock(t *testing.T) {
+	data := bytes.Repeat([]byte{0x42}, int(blockSize+777777))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+		for off := 0; off < len(data); {
+			end := min(off+16384, len(data))
+			if _, e := w.Write(data[off:end]); e != nil {
+				return
+			}
+			off = end
+		}
+	}))
+	defer srv.Close()
+	rf := makeRF(srv.URL, "buffered.bin", data)
+	root, state := t.TempDir(), t.TempDir()
+	j := testJob()
+	st, e := downloadOne(context.Background(), srv.Client(), j, endpoint{}, rf, root, state, "test", false)
+	if e != nil || !st.Source || j.netBytes.Load() != int64(len(data)) {
+		t.Fatalf("buffered download: %+v %v, counted=%d", st, e, j.netBytes.Load())
+	}
+	cp, ok, e := loadCheckpoint(filepath.Join(state, digestString(rf.Rel)))
+	if e != nil || !ok || !cp.Complete || len(cp.Blocks) != 2 || cp.Blocks[0].Size != blockSize || cp.Blocks[1].Size != 777777 {
+		t.Fatal("checkpoint compatibility lost")
 	}
 }

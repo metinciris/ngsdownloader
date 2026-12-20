@@ -23,8 +23,9 @@ jobs:
         run: |
           mkdir -p dist
           export CGO_ENABLED=0
-          VERSION=${GITHUB_REF_NAME#v}
-          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VERSION=0.1.0; fi
+          VERSION=$(sed -n 's/^var version = "\([^"]*\)"$/\1/p' main.go)
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then [[ "$GITHUB_REF_NAME" == "v$VERSION" ]] || exit 1; fi
           GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o dist/ngsdownloader-windows-amd64.exe .
           GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o dist/ngsdownloader-linux-amd64 .
           VERSION="$VERSION" python3 - <<'PY'
@@ -55,11 +56,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            if ! gh release view v0.1.0-preview --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release create v0.1.0-preview dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "NGS Downloader 0.1.0 — Pilot" --notes "Pilot: sentetik testler; gerçek GenCloudDrive ve Windows çalışma testi henüz yapılmadı."
-            fi
+          VERSION=$(python3 -c 'import json; print(json.load(open("dist/manifest.json"))["version"])')
+          if [[ "$VERSION" == "0.1.0" && "$GITHUB_REF" == refs/heads/main ]]; then
+            TAG=v0.1.0-preview
           else
-            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "NGS Downloader $GITHUB_REF_NAME" --generate-notes
+            TAG="v$VERSION"
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists: $TAG"
+            exit 0
+          fi
+          if [[ "$TAG" == v0.1.0-preview ]]; then
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "NGS Downloader $VERSION — Pilot" --notes "Pilot release."
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "NGS Downloader $TAG" --generate-notes
           fi

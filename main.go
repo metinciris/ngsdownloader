@@ -19,10 +19,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-var version = "0.1.0"
+var version = "0.1.1"
 
 //go:embed web/index.html
 var indexHTML string
@@ -33,6 +34,8 @@ type app struct {
 	current             *job
 	gate                *limiter
 	origin, host, token string
+	picking             atomic.Bool
+	pickFolder          func(context.Context, string) (string, error)
 }
 
 func newApp(host string) *app {
@@ -40,7 +43,7 @@ func newApp(host string) *app {
 	if _, e := rand.Read(b); e != nil {
 		panic(e)
 	}
-	return &app{gate: persistentLimiter(), host: host, origin: "http://" + host, token: hex.EncodeToString(b)}
+	return &app{gate: persistentLimiter(), host: host, origin: "http://" + host, token: hex.EncodeToString(b), pickFolder: chooseFolder}
 }
 func (a *app) guarded(w http.ResponseWriter, r *http.Request) bool {
 	if r.Host != a.host {
@@ -109,6 +112,36 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sendJSON(w, j.snapshot())
+	case "/api/folder":
+		if !a.authorized(w, r) {
+			return
+		}
+		var req struct {
+			Initial string `json:"initial"`
+		}
+		if e := decodeJSON(w, r, &req); e != nil {
+			http.Error(w, "Geçersiz klasör isteği", 400)
+			return
+		}
+		if !a.picking.CompareAndSwap(false, true) {
+			http.Error(w, "Klasör seçim penceresi zaten açık", 409)
+			return
+		}
+		defer a.picking.Store(false)
+		// A native dialog may take longer than the ordinary request timeout.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+		defer cancel()
+		path, e := a.pickFolder(ctx, req.Initial)
+		if e != nil {
+			http.Error(w, "Klasör seçici açılamadı veya zaman aşımına uğradı. Yolu elle girebilirsiniz.", 500)
+			return
+		}
+		if path != "" && !filepath.IsAbs(path) {
+			http.Error(w, "Geçersiz klasör", 400)
+			return
+		}
+		sendJSON(w, map[string]string{"path": path})
 	case "/api/start":
 		if !a.authorized(w, r) {
 			return
@@ -186,6 +219,7 @@ func main() {
 		return
 	}
 	if !*noUpdate {
+		fmt.Println("Güncelleme kontrol ediliyor…")
 		if checkUpdate() {
 			return
 		}
@@ -198,7 +232,11 @@ func main() {
 	server := &http.Server{Handler: a, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	fmt.Printf("NGS Downloader Web %s\nYerel panel: %s\nTarayıcı kapansa da işlem devam eder. Güvenli durdurmak için paneli kullanın.\n", version, a.origin)
 	if !*noBrowser {
-		_ = openBrowser(a.origin)
+		go func() {
+			if err := openBrowser(a.origin); err != nil {
+				log.Printf("Tarayıcı açılamadı. Bu adresi tarayıcıda açın: %s", a.origin)
+			}
+		}()
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()

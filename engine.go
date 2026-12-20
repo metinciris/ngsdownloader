@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -368,6 +369,9 @@ func transfer(ctx context.Context, client *http.Client, j *job, ep endpoint, rf 
 			}
 		}
 	}()
+	// Coalesce TLS/body reads into larger disk writes without changing 64 MiB checkpoints.
+	// Only one bounded buffer per active connection; no extra network connections.
+	buffered := bufio.NewWriterSize(io.Discard, 512<<10)
 	for offset < rf.Size {
 		count := rf.Size - offset
 		if count > blockSize {
@@ -375,7 +379,15 @@ func transfer(ctx context.Context, client *http.Client, j *job, ep endpoint, rf 
 		}
 		h := sha256.New()
 		w := countedWriter{w: io.MultiWriter(part, h), fn: func(n int64) { last.Store(time.Now().UnixNano()); j.netBytes.Add(n) }}
-		n, e := io.CopyN(w, resp.Body, count)
+		buffered.Reset(w)
+		n, e := io.CopyN(buffered, resp.Body, count)
+		if e == nil && n == count {
+			if err := buffered.Flush(); err != nil {
+				return fmt.Errorf("Disk yazımı başarısız: %w", err)
+			}
+		} else {
+			buffered.Reset(io.Discard)
+		}
 		if e != nil || n != count {
 			if te := part.Truncate(offset); te != nil {
 				return errors.New("Disk kesinti kaydı güvenli biçimde kısaltılamadı")
@@ -654,6 +666,9 @@ func runJob(ctx context.Context, j *job, s share, dest string) {
 		}
 	}
 	j.setState("İndiriliyor", "Gerçek veri akışı; doğruluk kontrolü etkin")
+	// Schedule large files first, so a pool is less likely to finish with one slow
+	// remaining BAM. Sidecars have already been fetched and validated above.
+	sort.SliceStable(files, func(i, k int) bool { return files[i].Size > files[k].Size })
 	queue := make(chan remoteFile)
 	var workers sync.WaitGroup
 	for w := 0; w < 4; w++ {
