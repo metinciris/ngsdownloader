@@ -1,0 +1,18 @@
+{
+  "version": "2.7",
+  "app_sha256": "05d4f8d1cefc6ca874553bb119d112a8ea8a85e34173df474fa7726f14059ccf",
+  "package_sha256": "4b1aaad80dfd97fc7657db3eaa058c5f141fe202d60753554fe17b8f8c3c1e88",
+  "parts": [
+    "https://raw.githubusercontent.com/metinciris/ngsdownloader/main/safe-downloader/package/v2.7/pkg_part_00.b64",
+    "https://raw.githubusercontent.com/metinciris/ngsdownloader/main/safe-downloader/package/v2.7/pkg_part_01.b64",
+    "https://raw.githubusercontent.com/metinciris/ngsdownloader/main/safe-downloader/package/v2.7/pkg_part_02.b64",
+    "https://raw.githubusercontent.com/metinciris/ngsdownloader/main/safe-downloader/package/v2.7/pkg_part_03.b64",
+    "https://raw.githubusercontent.com/metinciris/ngsdownloader/main/safe-downloader/package/v2.7/pkg_part_04.b64",
+    "https://raw.githubusercontent.com/metinciris/ngsdownloader/main/safe-downloader/package/v2.7/pkg_part_05.b64",
+    "https://raw.githubusercontent.com/metinciris/ngsdownloader/main/safe-downloader/package/v2.7/pkg_part_06.b64",
+    "https://raw.githubusercontent.com/metinciris/ngsdownloader/main/safe-downloader/package/v2.7/pkg_part_07.b64",
+    "https://raw.githubusercontent.com/metinciris/ngsdownloader/main/safe-downloader/package/v2.7/pkg_part_08.b64",
+    "https://raw.githubusercontent.com/metinciris/ngsdownloader/main/safe-downloader/package/v2.7/pkg_part_09.b64"
+  ],
+  "notes": "v2.7: aktarim SHA-256 ile bagimsiz tek gecis yerel checksum/GZIP CRC; otomatik/manuel paralellik, HTTP 429 ve Retry-After korumasi, guvenli Range kontrolu. 17 yerel regresyon testi gecti; gercek GenCloudDrive hiz testi bekleniyor."
+}
